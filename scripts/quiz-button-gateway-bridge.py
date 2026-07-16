@@ -53,6 +53,28 @@ class ButtonState:
 
 button_state = ButtonState()
 processed = set()
+    
+# 持久化 toggle 状态文件，重启后恢复
+TOGGLE_STATE_FILE = os.path.expanduser("~/.hermes/driving-test/toggle_state.json")
+    
+def _save_toggle_state():
+    try:
+        with open(TOGGLE_STATE_FILE, "w") as f:
+            json.dump({str(k): list(v) for k, v in button_state._toggled.items()}, f)
+    except:
+        pass
+    
+def _load_toggle_state():
+    try:
+        if os.path.exists(TOGGLE_STATE_FILE):
+            with open(TOGGLE_STATE_FILE) as f:
+                data = json.load(f)
+                for k, v in data.items():
+                    button_state._toggled[int(k)] = set(v)
+    except:
+        pass
+    
+_load_toggle_state()
 
 
 def call_process_answer(q_index: int, answer: str) -> bool:
@@ -88,6 +110,7 @@ def handle_toggle(m: re.Match):
         return
     processed.add(key)
     button_state.set_toggle(q_index, answer)
+    _save_toggle_state()
     print(f"[Bridge] 🔄 多选toggle: Q{q_index} → {answer} (已记录)")
     sys.stdout.flush()
 
