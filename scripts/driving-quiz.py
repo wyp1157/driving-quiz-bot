@@ -697,30 +697,7 @@ def cmd_process_answer(question_index, user_answer):
             summary += "\n🏁 恭喜全部题库刷完一遍！"
         _send_qq_c2c_message(summary)
         
-        # 错题讲解推送
-        wrong = load_wrong()
-        if wrong:
-            wrong_sorted = sorted(wrong, key=lambda x: x.get("count", 0), reverse=True)
-            lines = ["📖 错题讲解 —— 趁热看看，下次不再错！"]
-            max_show = min(8, len(wrong_sorted))
-            for i, w in enumerate(wrong_sorted[:max_show]):
-                q_text = w.get("question", "")[:40]
-                if len(w.get("question", "")) > 40:
-                    q_text += "…"
-                ans = w.get("answer_text", w.get("answer", ""))
-                tip = w.get("answerSkillExplain", w.get("explain", ""))
-                count = w.get("count", 1)
-                lines.append(f"\n{i+1}. {q_text}")
-                lines.append(f"   ✅ 正确答案：{ans}")
-                lines.append(f"   💡 {tip[:60]}")
-                if count > 1:
-                    lines.append(f"   ⚠️ 错了{count}次，重点关注！")
-            if len(wrong_sorted) > max_show:
-                lines.append(f"\n📌 还有{len(wrong_sorted)-max_show}道错题，/quiz wrong 查看全部")
-            lines.append(f"\n📊 合计错题{len(wrong_sorted)}道，继续加油💪")
-            _send_qq_c2c_message("\n".join(lines))
-        
-        # 同步 GitHub
+        # 同步 GitHub（错题讲解由主循环统一推送，不重复发）
         import subprocess
         sync_ret = subprocess.run(
             ["bash", os.path.expanduser("~/.hermes/scripts/sync-driving-records.sh")],
@@ -749,8 +726,11 @@ def cmd_process_next(question_index, user_answer):
     cmd_process_answer(question_index, user_answer)
     state = load_state()
     idx = state["current_index"]
+    # 如果主循环在跑（有进程锁），不重复发题，主循环会处理
     if state["status"] == "in_progress" and idx < len(state["questions"]):
-        cmd_send()
+        import os as _os
+        if not _os.path.exists(_os.path.join(_os.path.expanduser("~/.hermes/driving-test"), "quiz.lock")):
+            cmd_send()
 
 def cmd_reset():
     state = load_state()
@@ -1224,36 +1204,18 @@ def _run_quiz(total_questions, poll_timeout):
     if remaining <= 0:
         summary += "\n🏁 恭喜全部题库刷完一遍！"
     _send_qq_c2c_message(summary)
-
-    # 错题讲解推送
-    wrong = load_wrong()
-    if wrong:
-        wrong_sorted = sorted(wrong, key=lambda x: x.get("count", 0), reverse=True)
-        lines = ["📖 **错题讲解 —— 趁热看看，下次不再错！**"]
-        max_show = min(8, len(wrong_sorted))
-        for i, w in enumerate(wrong_sorted[:max_show]):
-            q_text = w.get("question", "")[:40]
-            if len(w.get("question", "")) > 40:
-                q_text += "…"
-            ans = w.get("answer_text", w.get("answer", ""))
-            tip = w.get("answerSkillExplain", w.get("explain", ""))
-            count = w.get("count", 1)
-            lines.append(f"\n{i+1}. {q_text}")
-            lines.append(f"   ✅ 正确答案：{ans}")
-            lines.append(f"   💡 {tip[:60]}")
-            if count > 1:
-                lines.append(f"   ⚠️ 错了{count}次，重点关注！")
-        if len(wrong_sorted) > max_show:
-            lines.append(f"\n📌 还有{len(wrong_sorted)-max_show}道错题，/quiz wrong 查看全部")
-        lines.append(f"\n📊 合计错题{len(wrong_sorted)}道，继续加油💪")
-        _send_qq_c2c_message("\n".join(lines))
-
+        
     # 同步 GitHub
     import subprocess
     sync_script = pathlib.Path.home() / '.hermes' / 'scripts' / 'sync-driving-records.sh'
     if sync_script.exists():
         subprocess.Popen(['bash', str(sync_script)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    state["status"] = "completed"
+    state["session_count_today"] = state.get("session_count_today", 0) + 1
+    save_state(state)
+    return
 
 
 def _check_button_answer_file():
