@@ -681,20 +681,7 @@ def cmd_process_answer(question_index, user_answer):
         state["status"] = "completed"
         save_state(state)
         
-        # 发送完成报告
-        rate = state["correct_count"] / state["total_asked"] * 100 if state["total_asked"] > 0 else 0
-        wrong_count = state["total_asked"] - state["correct_count"]
-        correct_total = len(load_correct())
-        all_q = filter_questions_for_region(load_questions())
-        total_bank = len(all_q)
-        remaining = total_bank - correct_total
-        
-        summary = f"🎉 答题完成！{state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%）\n📚 错题{len(load_wrong())}道 | 已刷{correct_total}/{total_bank}题"
-        if remaining <= 0:
-            summary += "\n🏁 恭喜全部题库刷完一遍！"
-        _send_qq_c2c_message(summary)
-        
-        # 同步 GitHub（错题讲解由主循环统一推送，不重复发）
+        # 完成报告由主循环（_run_quiz）统一发送，这里不重复发
         import subprocess
         sync_ret = subprocess.run(
             ["bash", os.path.expanduser("~/.hermes/scripts/sync-driving-records.sh")],
