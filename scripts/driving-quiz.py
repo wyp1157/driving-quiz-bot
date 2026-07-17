@@ -724,13 +724,7 @@ def cmd_process_next(question_index, user_answer):
         user_answer: answer string (e.g. "A", "B", "ABD")
     """
     cmd_process_answer(question_index, user_answer)
-    state = load_state()
-    idx = state["current_index"]
-    # 如果主循环在跑（有进程锁），不重复发题，主循环会处理
-    if state["status"] == "in_progress" and idx < len(state["questions"]):
-        import os as _os
-        if not _os.path.exists(_os.path.join(_os.path.expanduser("~/.hermes/driving-test"), "quiz.lock")):
-            cmd_send()
+    # 不发题——主循环（_run_quiz）会负责发下一题，避免重复发送
 
 def cmd_reset():
     state = load_state()
