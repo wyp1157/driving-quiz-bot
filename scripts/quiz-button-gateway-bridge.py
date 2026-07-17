@@ -9,6 +9,8 @@
 """
 import json, os, re, subprocess, sys, time
 
+STARTUP_TIME = time.time()  # 桥接启动时间，忽略早于这个时间的toggle
+
 GATEWAY_LOG = os.path.expanduser("~/.hermes/logs/gateway.log")
 SCRIPT = os.path.expanduser("~/.hermes/scripts/driving-quiz.py")
 POLL_INTERVAL = 0.5
@@ -93,9 +95,16 @@ def call_process_answer(q_index: int, answer: str) -> bool:
         return False
 
 
+processed_direct = set()  # 去重: (q_index, answer)
+
+
 def handle_direct(m: re.Match) -> bool:
     q_index = int(m.group("q_index"))
     answer = m.group("answer")
+    key = (q_index, answer)
+    if key in processed_direct:
+        return True
+    processed_direct.add(key)
     button_state.clear_question(q_index)
     print(f"[Bridge] 📩 单选: Q{q_index} → {answer}")
     sys.stdout.flush()
@@ -105,10 +114,7 @@ def handle_direct(m: re.Match) -> bool:
 def handle_toggle(m: re.Match):
     q_index = int(m.group("q_index"))
     answer = m.group("answer")
-    key = ("toggle", q_index, answer)
-    if key in processed:
-        return
-    processed.add(key)
+    # 不设去重：不同session相同toggle会互相拦截，导致当前session丢失
     button_state.set_toggle(q_index, answer)
     _save_toggle_state()
     print(f"[Bridge] 🔄 多选toggle: Q{q_index} → {answer} (已记录)")
@@ -140,16 +146,29 @@ def follow_log(path: str):
 
 
 def scan_recent_toggles(path: str, lookback_seconds: int = 120):
-    """启动时扫描最近 N 秒的 toggle 事件，避免重启后丢失状态。"""
+    """启动时只扫描最近 N 秒的 toggle 事件（按日志时间戳过滤）"""
     if not os.path.exists(path):
         return
     cutoff = time.time() - lookback_seconds
+    # 日志时间戳格式: "2026-07-17 09:11:20,871"
+    ts_pattern = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 m = TOGGLE_PATTERN.search(line)
-                if m:
-                    handle_toggle(m)
+                if not m:
+                    continue
+                # 解析行首时间戳
+                ts_m = ts_pattern.match(line)
+                if ts_m:
+                    try:
+                        from datetime import datetime
+                        line_time = datetime.strptime(ts_m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+                        if line_time < cutoff:
+                            continue  # 太旧的跳过
+                    except:
+                        pass
+                handle_toggle(m)
     except Exception:
         pass
 
