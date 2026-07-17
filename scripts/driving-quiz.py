@@ -80,9 +80,7 @@ def _send_qq_c2c_message(text, keyboard=None, file_info=None):
         return False
 
     url = "https://api.sgroup.qq.com/v2/users/%s/messages" % QQ_USER_OPENID
-    body = {
-        "content": text,
-    }
+    body = {}
 
     if file_info:
         # msg_type: 7 = Markdown + media（图片嵌入文本中）
