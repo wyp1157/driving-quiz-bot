@@ -589,8 +589,7 @@ def cmd_answer(user_ans):
     
     print("---")
     print(format_question(next_q, idx))
-    # 兼容旧 answer 命令：仍自动发送下一题；正式门禁已切到 quiz 全自动循环。
-    cmd_send()
+    # cmd_send() 已废弃——发题由主循环（_run_quiz）统一负责
 
 def cmd_process_answer(question_index, user_answer):
     """处理单个按钮答案（由gateway回调或watchdog cron触发）。
