@@ -105,22 +105,21 @@ quiz:submit_5
 }
 ```
 
-### 多选题键盘
-每行 2 个选项 + 底部提交按钮：
+`visited_label` 必须与原 `label` 保持一致。QQ 客户端可能把按钮显示为“已访问”后不再触发第二次点击，导致反选失效；多选按钮的选择/取消由后端 toggle 状态集处理。
 ```json
 {
   "content": {
     "rows": [
       {
         "buttons": [
-          {"id": "q_0_A", "render_data": {"label": "⬜ A 双手握稳", "visited_label": "✅ A 双手握稳", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:A"}},
-          {"id": "q_0_B", "render_data": {"label": "⬜ B 迅速转向", "visited_label": "✅ B 迅速转向", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:B"}}
+          {"id": "q_0_A", "render_data": {"label": "⬜ A 双手握稳", "visited_label": "⬜ A 双手握稳", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:A"}},
+          {"id": "q_0_B", "render_data": {"label": "⬜ B 迅速转向", "visited_label": "⬜ B 迅速转向", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:B"}}
         ]
       },
       {
         "buttons": [
-          {"id": "q_0_C", "render_data": {"label": "⬜ C 逐渐降低", "visited_label": "✅ C 逐渐降低", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:C"}},
-          {"id": "q_0_D", "render_data": {"label": "⬜ D 急踏制动", "visited_label": "✅ D 急踏制动", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:D"}}
+          {"id": "q_0_C", "render_data": {"label": "⬜ C 逐渐降低", "visited_label": "⬜ C 逐渐降低", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:C"}},
+          {"id": "q_0_D", "render_data": {"label": "⬜ D 急踏制动", "visited_label": "⬜ D 急踏制动", "style": 1}, "action": {"type": 1, "data": "quiz:toggle_1:D"}}
         ]
       },
       {

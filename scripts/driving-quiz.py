@@ -12,7 +12,7 @@
   python3 driving-quiz.py send                       -> 发送当前题目(含QQ Bot按钮)
   python3 driving-quiz.py check-button               -> 检查是否有按钮答题结果
 """
-import json, sys, os, random, time, base64, urllib.request, urllib.error, pathlib
+import json, sys, os, random, time, base64, urllib.request, urllib.error, urllib.parse, pathlib, fcntl, contextlib
 from datetime import date, datetime
 
 # ===== 加载 .env 文件（先加载，这样后续 os.environ.get 能读到）=====
@@ -33,8 +33,25 @@ QUESTIONS_FILE = os.path.join(BASE, "questions.json")
 STATE_FILE = os.path.join(BASE, "quiz_state.json")
 WRONG_FILE = os.path.join(BASE, "wrong_questions.json")
 CORRECT_FILE = os.path.join(BASE, "correct_questions.json")
+QUIZ_STATS_FILE = os.path.join(BASE, "quiz_stats.json")
+# 兼容早期未完成实现；只用于迁移，不再作为主统计源。
+LIFETIME_CORRECT_FILE = os.path.join(BASE, "correct_questions_lifetime.json")
 BUTTON_ANSWER_FILE = os.path.join(BASE, "button_answer.json")
+SEND_LOCK_FILE = os.path.join(BASE, "send.lock")
+ANSWER_LOCK_FILE = os.path.join(BASE, "answer.lock")
+COMPLETION_LOCK_FILE = os.path.join(BASE, "completion.lock")
 DEFAULT_QUIZ_COUNT = 20
+
+@contextlib.contextmanager
+def _exclusive_file_lock(path):
+    """跨进程互斥锁，覆盖状态检查与发送/推进临界区。"""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 # ===== QQ Bot API helpers =====
 QQ_APP_ID = os.environ.get("QQ_APP_ID", "1903407760")
@@ -155,7 +172,10 @@ def _build_multi_choice_keyboard(question_index, titles, items=None):
                 "id": "q_%d_%s" % (question_index, letter),
                 "render_data": {
                     "label": label,
-                    "visited_label": "✅ %s" % letter,
+                    # 多选按钮必须允许重复点击：第二次点击用于取消选择。
+                    # visited_label 会让 QQ 将按钮标记为已访问，部分客户端随后不再回调，
+                    # 导致“再点一次取消”失效；这里保持原标签，交互由后端 Set toggle 处理。
+                    "visited_label": label,
                     "style": 1,
                 },
                 "action": {
@@ -292,7 +312,7 @@ def filter_questions_for_region(questions):
     return questions
 def load_state():
     if not os.path.exists(STATE_FILE):
-        return {"today": str(date.today()), "status": "pending", "questions": [], "current_index": 0, "correct_count": 0, "total_asked": 0}
+        return {"today": str(date.today()), "status": "pending", "questions": [], "current_index": 0, "last_announced_index": -1, "correct_count": 0, "total_asked": 0}
     with open(STATE_FILE, "r", encoding="utf-8") as f:
         state = json.load(f)
     # 如果日期变了且有进行中的答题，保留状态（支持跨日答题）
@@ -300,12 +320,17 @@ def load_state():
         if state.get("status") == "in_progress":
             state["today"] = str(date.today())
         else:
-            state = {"today": str(date.today()), "status": "pending", "questions": [], "current_index": 0, "correct_count": 0, "total_asked": 0}
+            state = {"today": str(date.today()), "status": "pending", "questions": [], "current_index": 0, "last_announced_index": -1, "correct_count": 0, "total_asked": 0}
     return state
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    """原子写入：先写临时文件再 rename，防止被并发读读到半截文件"""
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_FILE)
 
 def load_wrong():
     if not os.path.exists(WRONG_FILE):
@@ -323,9 +348,94 @@ def load_correct():
     with open(CORRECT_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
+
 def save_correct(correct):
     with open(CORRECT_FILE, "w", encoding="utf-8") as f:
         json.dump(correct, f, ensure_ascii=False, indent=2)
+
+
+def _atomic_write_json(path, data):
+    """原子写 JSON，避免进程中断留下半截统计文件。"""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _new_quiz_stats(lifetime_answered_total, migration_source):
+    now = datetime.now().isoformat(timespec="seconds")
+    return {
+        "version": 1,
+        "lifetime_answered_total": max(0, int(lifetime_answered_total)),
+        "created_at": now,
+        "updated_at": now,
+        "migration_source": migration_source,
+    }
+
+
+def load_quiz_stats():
+    """读取独立累计统计；首次运行进行保守迁移，绝不从当前45覆盖已知历史值。"""
+    if os.path.exists(QUIZ_STATS_FILE):
+        with open(QUIZ_STATS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"统计文件格式错误: {QUIZ_STATS_FILE}")
+        data.setdefault("version", 1)
+        data["lifetime_answered_total"] = max(0, int(data.get("lifetime_answered_total", 0)))
+        return data
+
+    candidates = [(len(load_correct()), "correct_questions_count")]
+    if os.path.exists(LIFETIME_CORRECT_FILE):
+        try:
+            with open(LIFETIME_CORRECT_FILE, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+            legacy_total = legacy if isinstance(legacy, int) else legacy.get("total", 0)
+            candidates.append((int(legacy_total), "legacy_lifetime_file"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError, AttributeError):
+            pass
+
+    # 已有历史推送确认 2026-07-23 时累计为1821；迁移时再叠加其后现存轮次的已答数。
+    state = load_state()
+    post_history_answers = int(state.get("total_asked", 0)) if state.get("today", "") > "2026-07-23" else 0
+    candidates.append((1821 + post_history_answers, "confirmed_history_2026-07-23_plus_current_round"))
+    baseline, source = max(candidates, key=lambda item: item[0])
+    stats = _new_quiz_stats(baseline, source)
+    _atomic_write_json(QUIZ_STATS_FILE, stats)
+    return stats
+
+
+def save_quiz_stats(stats):
+    stats = dict(stats)
+    stats["version"] = 1
+    stats["lifetime_answered_total"] = max(0, int(stats.get("lifetime_answered_total", 0)))
+    stats["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    _atomic_write_json(QUIZ_STATS_FILE, stats)
+
+
+def record_answer_once(state, question_id):
+    """每道已接收答案只累计一次；去重标记与轮次状态一起持久化。"""
+    answered_ids = state.setdefault("lifetime_counted_question_ids", [])
+    marker = f"{state.get('today', '')}:{state.get('current_index', 0)}:{question_id}"
+    if marker in answered_ids:
+        return load_quiz_stats()["lifetime_answered_total"]
+
+    stats = load_quiz_stats()
+    stats["lifetime_answered_total"] += 1
+    stats["last_event"] = {
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "question_id": str(question_id),
+        "round_date": state.get("today", ""),
+        "round_index": int(state.get("current_index", 0)),
+    }
+    save_quiz_stats(stats)
+    answered_ids.append(marker)
+    return stats["lifetime_answered_total"]
+
+
+def load_lifetime_answered_total():
+    return load_quiz_stats()["lifetime_answered_total"]
 
 # ===== 格式化题目 =====
 def get_question_media(q):
@@ -428,6 +538,17 @@ def get_answer_text(q):
     
     return answer_text
 
+
+def question_locator_url(question):
+    """生成可点击的原题搜索链接，便于在QQ里快速定位题目。"""
+    query = urllib.parse.quote(str(question or ""), safe="")
+    return f"https://www.baidu.com/s?wd={query}"
+
+
+def question_locator_markdown(question):
+    """返回QQ Markdown可点击的原题定位链接。"""
+    return f"[🔗 定位原题]({question_locator_url(question)})"
+
 def check_answer(q, user_answer):
     """检查答案是否正确（多选题排序无关）"""
     correct = "".join(sorted(q["answer"].upper().replace(" ", "").replace(",", "")))
@@ -440,10 +561,11 @@ def cmd_status():
     today = str(date.today())
     same_day = state["today"] == today
     
-    correct_total = len(load_correct())
+    lifetime_total = load_lifetime_answered_total()
+    unique_correct = len(load_correct())
     questions_all = filter_questions_for_region(load_questions())
     total_bank = len(questions_all)
-    progress = f" | 累计已刷{correct_total}/{total_bank}题"
+    progress = f" | 累计作答{lifetime_total}题，历史唯一答对{unique_correct}/{total_bank}题"
     
     if not same_day or state["status"] == "pending":
         print(f"今日({today})：❌ 未答题{progress}")
@@ -475,6 +597,7 @@ def cmd_answer(user_ans):
     q = state["questions"][idx]
     correct = check_answer(q, user_ans)
     answer_text = get_answer_text(q)
+    record_answer_once(state, q["id"])
     
     if correct:
         state["correct_count"] += 1
@@ -534,46 +657,7 @@ def cmd_answer(user_ans):
         state["status"] = "completed"
         state["current_index"] = idx
         save_state(state)
-        rate = state["correct_count"] / state["total_asked"] * 100 if state["total_asked"] > 0 else 0
-        wrong_count = state["total_asked"] - state["correct_count"]
-        correct_total = len(load_correct())
-        questions_all = filter_questions_for_region(load_questions())
-        total_bank = len(questions_all)
-        remaining = total_bank - correct_total
-        print("---")
-        print(f"🎉 答题完成！{state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%），错了{wrong_count}题已自动记入错题本")
-        print(f"错题总数：{len(load_wrong())}题 — 每道错题都会在后续抽考中反复出现直到记住！")
-        print(f"已累计答对{correct_total}/{total_bank}题")
-        print("✅ 今日门禁已开，可以自由使用了！")
-        # 发QQ通知
-        summary = f"🎉 答题完成！{state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%）\n📚 错题{len(load_wrong())}道 | 已刷{correct_total}/{total_bank}题"
-        if remaining <= 0:
-            summary += "\n🏁 恭喜全部题库刷完一遍！"
-        _send_qq_c2c_message(summary)
-        # ===== 错题讲解推送 =====
-        wrong = load_wrong()
-        if wrong:
-            wrong_sorted = sorted(wrong, key=lambda x: x.get("count", 0), reverse=True)
-            lines = ["📖 错题讲解 —— 趁热看看，下次不再错！"]
-            # 最多展示8题（多了QQ一条装不下）
-            max_show = min(8, len(wrong_sorted))
-            for i, w in enumerate(wrong_sorted[:max_show]):
-                q_text = w.get("question", "")[:40]
-                if len(w.get("question", "")) > 40:
-                    q_text += "…"
-                ans = w.get("answer_text", w.get("answer", ""))
-                tip = w.get("answerSkillExplain", w.get("explain", ""))
-                count = w.get("count", 1)
-                lines.append(f"\n{i+1}. {q_text}")
-                lines.append(f"   ✅ 正确答案：{ans}")
-                lines.append(f"   💡 {tip[:60]}")
-                if count > 1:
-                    lines.append(f"   ⚠️ 错了{count}次，重点关注！")
-            if len(wrong_sorted) > max_show:
-                lines.append(f"\n📌 还有{len(wrong_sorted)-max_show}道错题，/quiz wrong 查看全部")
-            # 薄弱点总结
-            lines.append(f"\n📊 合计错题{len(wrong_sorted)}道，继续加油💪")
-            _send_qq_c2c_message("\n".join(lines))
+        _send_completion_report(state)
         return
     
     state["current_index"] = idx
@@ -589,21 +673,13 @@ def cmd_answer(user_ans):
     print(format_question(next_q, idx))
     # cmd_send() 已废弃——发题由主循环（_run_quiz）统一负责
 
-def cmd_process_answer(question_index, user_answer):
-    """处理单个按钮答案（由gateway回调或watchdog cron触发）。
-    
-    这是异步答题流程的核心：不再由cmd_quiz同步等待，
-    而是每次用户点按钮时单独处理、推进状态。
-    
-    Args:
-        question_index: 按钮数据中的题号（从1开始）
-        user_answer: 答案字符串（如 "A", "B", "ABD"）
-    """
+def _cmd_process_answer_unlocked(question_index, user_answer):
+    """处理单个按钮答案；返回本次是否实际推进了题目。"""
     state = load_state()
     
     # 验证：必须有进行中的答题
     if state["status"] != "in_progress":
-        return
+        return False
     
     # 清除按钮回答文件（无论是否匹配当前题目，防止看门狗重复轮询）
     if os.path.exists(BUTTON_ANSWER_FILE):
@@ -615,16 +691,27 @@ def cmd_process_answer(question_index, user_answer):
     # 验证：题号必须匹配当前题目
     idx = state["current_index"]
     if question_index != idx + 1:
-        return
+        return False
     
     # 验证：索引范围
     if idx >= len(state["questions"]):
-        return
+        return False
     
     q = state["questions"][idx]
     
+    # 防护：多选题目收到单个字母的答案 → 可能是 toggle 丢失或直通误触
+    if q.get("type") == 2 and len(user_answer.strip().replace(",", "").replace(" ", "")) <= 1:
+        print(f"[Guard] ⚠️ 多选Q{question_index}收到单选项'{user_answer}'，拒绝并等待toggle+submit")
+        _send_qq_c2c_message(
+            f"⚠️ **第{question_index}题是多选题**\n"
+            f"你只提交了「{user_answer}」，请用 toggle 勾选全部正确选项后点击「提交」。\n"
+            f"（可能是按钮状态掉了，重新 toggle 一下即可）"
+        )
+        return False
+    
     correct = check_answer(q, user_answer)
     answer_text = get_answer_text(q)
+    record_answer_once(state, q["id"])
     
     if correct:
         state["correct_count"] += 1
@@ -667,32 +754,32 @@ def cmd_process_answer(question_index, user_answer):
         save_wrong(wrong)
         tip = q.get('answerSkillExplain', q.get('remark', '')) or ''
         fb_parts = [f"❌ **第{idx+1}题 答错了**", f"✅ 正确答案：{answer_text}"]
+        # 多选时，提示用户实际提交的答案，便于发现 toggle 丢失问题
+        if q.get("type") == 2:
+            fb_parts.append(f"📤 你的答案：{user_answer}")
         if tip:
             fb_parts.append(f"📖 {tip[:200]}")
         fb_parts.append("📝 已记入错题本，下次还会抽考！")
         _send_qq_c2c_message("\n".join(fb_parts))
-    
-    # 推进到下一题
+
+    # 只更新状态；下一题由 _run_quiz() 主循环统一发送。
     idx += 1
     state["current_index"] = idx
-    
-    # 检查是否全部答完
     if idx >= len(state["questions"]):
         state["status"] = "completed"
         save_state(state)
-        
-        # 完成报告由主循环（_run_quiz）统一发送，这里不重复发
-        import subprocess
-        sync_ret = subprocess.run(
-            ["bash", os.path.expanduser("~/.hermes/scripts/sync-driving-records.sh")],
-            capture_output=True, text=True, timeout=30
-        )
-        if sync_ret.returncode == 0:
-            print("[GitHub] ✅ 答题记录已同步")
-        else:
-            print("[GitHub] ⚠️ 同步失败: %s" % sync_ret.stderr.strip())
-    else:
-        save_state(state)
+        return True
+    save_state(state)
+
+    # 这里只推进状态，不在答案处理函数里发题；下一题由外层唯一发送者负责。
+    return True
+
+
+def cmd_process_answer(question_index, user_answer):
+    """跨进程串行处理答案，重复回调只能推进一次当前题。"""
+    with _exclusive_file_lock(ANSWER_LOCK_FILE):
+        return _cmd_process_answer_unlocked(question_index, user_answer)
+
 
 def cmd_process_next(question_index, user_answer):
     """Process a button answer and immediately send the next question.
@@ -707,8 +794,19 @@ def cmd_process_next(question_index, user_answer):
         question_index: 1-based question number from button data
         user_answer: answer string (e.g. "A", "B", "ABD")
     """
-    cmd_process_answer(question_index, user_answer)
-    # 不发题——主循环（_run_quiz）会负责发下一题，避免重复发送
+    advanced = cmd_process_answer(question_index, user_answer)
+
+    # 过期/重复回调没有实际推进，绝不能再次发题或完成报告。
+    if not advanced:
+        return
+
+    # 按钮桥接是独立进程调用的，主答题进程可能已经退出或并未在轮询；
+    # 因此这里必须负责把反馈后的下一题发出去，不能只更新状态。
+    after = load_state()
+    if after.get("status") == "in_progress":
+        cmd_send()
+    elif after.get("status") == "completed":
+        _send_completion_report(after)
 
 def cmd_reset():
     state = load_state()
@@ -740,6 +838,7 @@ def cmd_wrong():
     print(f"📚 错题本（共{len(wrong)}题）：")
     for i, w in enumerate(wrong[:10]):
         print(f"\n{i+1}. {w['question']}")
+        print(f"   {question_locator_url(w['question'])}")
         print(f"   正确答案：{w.get('answer_text', w['answer'])}")
         print(f"   错了{w.get('count', 1)}次 | {w.get('explain', '')[:80]}")
     if len(wrong) > 10:
@@ -749,6 +848,7 @@ def cmd_wrong():
     with open(os.path.join(BASE, "wrong_questions.txt"), "w", encoding="utf-8") as f:
         for i, w in enumerate(wrong):
             f.write(f"{i+1}. {w['question']}\n")
+            f.write(f"   定位原题：{question_locator_url(w['question'])}\n")
             f.write(f"   答案：{w.get('answer_text', w['answer'])}\n")
             f.write(f"   解析：{w.get('explain', '')}\n")
             f.write(f"   错误次数：{w.get('count', 1)}\n\n")
@@ -761,7 +861,8 @@ def cmd_correct():
     total = len(questions)
     done = len(correct)
     pct = done / total * 100 if total > 0 else 0
-    print(f"📊 已累计答对：{done}/{total}题（{pct:.1f}%）")
+    print(f"📊 累计作答：{load_lifetime_answered_total()}题")
+    print(f"✅ 历史唯一答对：{done}/{total}题（{pct:.1f}%）")
     remaining = total - done
     if remaining <= 0:
         print("🏁 恭喜！全部题库已刷完一遍。继续刷题将启用新的随机循环！")
@@ -778,7 +879,62 @@ def cmd_bypass():
         return False
 
 
-def cmd_send():
+def _send_completion_report(state):
+    """发送答题完成总结、错题讲解，并同步记录；同一场只允许发送一次。"""
+    # process-next 和 _run_quiz 可能同时检测到 completed，必须把
+    # “检查+占位”放在同一个跨进程锁内，不能只靠普通状态字段。
+    with _exclusive_file_lock(COMPLETION_LOCK_FILE):
+        fresh = load_state()
+        if fresh.get("completion_report_sent"):
+            print("⏭️ 完成总结已发送，跳过重复推送")
+            return
+        fresh["completion_report_sent"] = True
+        save_state(fresh)
+        state = fresh
+
+        rate = state["correct_count"] / state["total_asked"] * 100 if state["total_asked"] > 0 else 0
+        lifetime_total = load_lifetime_answered_total()
+        unique_correct = len(load_correct())
+        all_q = filter_questions_for_region(load_questions())
+        total_bank = len(all_q)
+        remaining = total_bank - unique_correct
+
+        print(f"\n🏁 全部答完！{state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%）")
+        print(f"📚 错题{len(load_wrong())}道 | 累计作答{lifetime_total}题 | 历史唯一答对{unique_correct}/{total_bank}题")
+
+        summary = f"🎉 **答题完成！** {state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%）\n📚 错题{len(load_wrong())}道 | 累计作答{lifetime_total}题 | 历史唯一答对{unique_correct}/{total_bank}题"
+        if remaining <= 0:
+            summary += "\n🏁 恭喜全部题库刷完一遍！"
+        lines = [summary]
+        wrong = load_wrong()
+        if wrong:
+            wrong_sorted = sorted(wrong, key=lambda x: x.get("count", 0), reverse=True)
+            lines.append("\n📖 错题讲解 —— 趁热看看，下次不再错！")
+            max_show = min(8, len(wrong_sorted))
+            for i, w in enumerate(wrong_sorted[:max_show]):
+                q_text = w.get("question", "")[:40]
+                if len(w.get("question", "")) > 40:
+                    q_text += "…"
+                ans = w.get("answer_text", w.get("answer", ""))
+                tip = w.get("answerSkillExplain", w.get("explain", ""))
+                count = w.get("count", 1)
+                lines.append(f"\n{i+1}. {q_text}  {question_locator_markdown(w.get('question', ''))}")
+                lines.append(f"   ✅ 正确答案：{ans}")
+                lines.append(f"   💡 {tip[:60]}")
+                if count > 1:
+                    lines.append(f"   ⚠️ 错了{count}次，重点关注！")
+            if len(wrong_sorted) > max_show:
+                lines.append(f"\n📌 还有{len(wrong_sorted)-max_show}道错题，/quiz wrong 查看全部")
+            lines.append(f"\n📊 合计错题{len(wrong_sorted)}道，继续加油💪")
+        _send_qq_c2c_message("\n".join(lines))
+
+        import subprocess
+        sync_script = pathlib.Path.home() / '.hermes' / 'scripts' / 'sync-driving-records.sh'
+        if sync_script.exists():
+            subprocess.Popen(['bash', str(sync_script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _cmd_send_unlocked():
     """发送当前题目到QQ (含按钮键盘，有图则嵌入图片)"""
     state = load_state()
     if state["status"] != "in_progress":
@@ -815,11 +971,29 @@ def cmd_send():
 
     success = _send_qq_c2c_message(text, keyboard)
     if success:
+        # 记录本题已公告。按钮直通回调和串行主循环可能同时推进状态；
+        # 没有这个标记时，回调发送下一题后，主循环会把同一题再发一次。
+        state["last_announced_index"] = idx
+        save_state(state)
         print("✅ 题目已发送（含按钮%s）" % ("+图片" if img_sent else ""))
     else:
         print("⚠️ 题目发送失败（将使用文字模式）")
         print("---")
         print(text)
+
+
+def cmd_send():
+    """跨进程幂等发送：同一个 current_index 只允许一次发题。"""
+    with _exclusive_file_lock(SEND_LOCK_FILE):
+        state = load_state()
+        if state.get("status") != "in_progress":
+            print("❌ 没有进行中的答题")
+            return
+        idx = state.get("current_index", 0)
+        if state.get("last_announced_index", -1) >= idx:
+            print(f"[Q{idx+1}] ⏭️ 已发送，跳过重复发送（跨进程锁）")
+            return
+        _cmd_send_unlocked()
 
 
 def cmd_check_button():
@@ -927,6 +1101,14 @@ def _run_quiz(total_questions, poll_timeout):
         # 这里不直接进入循环——如果有按钮答案需要先处理
     else:
         # ===== 新选题 =====
+        # 清空旧 toggle 状态，防止跨 session 污染导致多选答案多出旧选项
+        _toggle_state_file = os.path.expanduser("~/.hermes/driving-test/toggle_state.json")
+        if os.path.exists(_toggle_state_file):
+            try:
+                os.remove(_toggle_state_file)
+            except OSError:
+                pass
+
         wrong = load_wrong()
         correct = load_correct()
         wrong_ids = {w["id"] for w in wrong}
@@ -934,9 +1116,10 @@ def _run_quiz(total_questions, poll_timeout):
 
         all_ids = {q["id"] for q in questions}
         if correct_ids >= all_ids:
-            save_correct([])
+            # 已完成一整轮时，不再清空累计正确记录；只重置本轮选题去重视图
+            # 这样 correct_questions.json 会继续作为长期累计统计使用，避免进度被抹掉。
             correct_ids = set()
-            print("🏁 全部题库已答完一遍，重新开始循环！")
+            print("🏁 全部题库已答完一遍，开启新一轮抽题（保留累计正确记录）！")
 
         selected = []
         wrong_pool = [q for q in questions if q["id"] in wrong_ids]
@@ -962,9 +1145,11 @@ def _run_quiz(total_questions, poll_timeout):
             "status": "in_progress",
             "questions": selected,
             "current_index": 0,
+            "last_announced_index": -1,
             "correct_count": 0,
             "total_asked": 0,
             "session_count_today": state.get("session_count_today", 0),
+            "completion_report_sent": False,
         }
         save_state(state)
         print(f"🎯 新一场答题开始（共{len(selected)}题）")
@@ -981,6 +1166,7 @@ def _run_quiz(total_questions, poll_timeout):
             continue
         idx = state["current_index"]
         q = state["questions"][idx]
+        already_announced = state.get("last_announced_index", -1) == idx
 
         # --- 步骤A：先检查是否有待处理的按钮答案 ---
         # （脚本退出后用户点按钮留下的，或网关异步写入的）
@@ -1047,28 +1233,12 @@ def _run_quiz(total_questions, poll_timeout):
             continue  # 直接到下一题
 
         # --- 步骤B：发当前题 ---
-        qtype = q.get("type", 1)
-        titles = q.get("itemsTitleArray", [])
-        items = q.get("itemsDescArray", [])
-
-        if qtype == 3:
-            keyboard = _build_judge_keyboard(idx)
-        elif qtype == 2:
-            keyboard = _build_multi_choice_keyboard(idx, titles, items)
+        # 所有发题统一走带跨进程锁/幂等检查的 cmd_send；已由按钮回调发送时，
+        # 连配图也一并跳过，避免出现“文字一次、图片两次”。
+        if already_announced:
+            print(f"[Q{idx+1}] ⏭️ 已由外部回调发送，跳过重复发送")
         else:
-            keyboard = _build_single_choice_keyboard(idx, titles, items)
-
-        text = format_question(q, idx, file_info=None)
-        success = _send_qq_c2c_message(text, keyboard)
-        if success:
-            print(f"[Q{idx+1}] ✅ 已发送（含按钮）")
-        else:
-            print(f"[Q{idx+1}] ⚠️ 发送失败")
-
-        img_url = (q.get("url", "") or "").strip()
-        if img_url:
-            print(f"[Q{idx+1}] 发送配图…")
-            _send_question_image_to_qq(img_url)
+            cmd_send()
 
         # --- 步骤C：等待回答 ---
         deadline = time.time() + poll_timeout
@@ -1145,6 +1315,8 @@ def _run_quiz(total_questions, poll_timeout):
 
                     state["current_index"] += 1
                     save_state(state)
+                    if state["current_index"] < len(state["questions"]):
+                        cmd_send()
                     answered = True
                     break
                 else:
@@ -1165,34 +1337,17 @@ def _run_quiz(total_questions, poll_timeout):
             return
 
     # ===== 全部答完 =====
-    state["status"] = "completed"
-    state["session_count_today"] = state.get("session_count_today", 0) + 1
-    save_state(state)
-
-    rate = state["correct_count"] / state["total_asked"] * 100 if state["total_asked"] > 0 else 0
-    correct_total = len(load_correct())
-    all_q = filter_questions_for_region(load_questions())
-    total_bank = len(all_q)
-    remaining = total_bank - correct_total
-
-    print(f"\n🏁 全部答完！{state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%）")
-    print(f"📚 错题{len(load_wrong())}道 | 已刷{correct_total}/{total_bank}题")
-
-    summary = f"🎉 **答题完成！** {state['correct_count']}/{state['total_asked']}正确（正确率{rate:.0f}%）\n📚 错题{len(load_wrong())}道 | 已刷{correct_total}/{total_bank}题"
-    if remaining <= 0:
-        summary += "\n🏁 恭喜全部题库刷完一遍！"
-    _send_qq_c2c_message(summary)
-        
-    # 同步 GitHub
-    import subprocess
-    sync_script = pathlib.Path.home() / '.hermes' / 'scripts' / 'sync-driving-records.sh'
-    if sync_script.exists():
-        subprocess.Popen(['bash', str(sync_script)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    state["status"] = "completed"
-    state["session_count_today"] = state.get("session_count_today", 0) + 1
-    save_state(state)
+    # 外部 bridge 的 process-next 可能已经先完成并写入报告标记；
+    # 这里必须重新读取共享状态，不能用旧快照 save_state 覆盖
+    # completion_report_sent，否则会把幂等标记抹掉，导致第二次推送。
+    final_state = load_state()
+    if final_state.get("status") != "completed":
+        final_state["status"] = "completed"
+        final_state["session_count_today"] = final_state.get("session_count_today", 0) + 1
+        final_state["last_announced_index"] = len(final_state["questions"]) - 1
+        save_state(final_state)
+    state = final_state
+    _send_completion_report(state)
     return
 
 
